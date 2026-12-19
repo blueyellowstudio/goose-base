@@ -7,10 +7,17 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// NoTransactionMarker, as the first line of a migration file, runs that file outside a
+// transaction, for statements Postgres refuses inside one (CREATE INDEX CONCURRENTLY).
+// The file and its version record are then not atomic: write such a file so it can run twice.
+const NoTransactionMarker = "-- simpledbmigrations:no-transaction"
 
 // Migration holds the connection pool used to run database migrations.
 type Migration struct {
@@ -51,6 +58,8 @@ func (m *Migration) getDBVersion() (int, error) {
 
 // RunMigrations checks the current DB version and executes all necessary migration
 // files from migrationsPath to bring the database up to requiredDbVersion.
+// Each file runs in one transaction with its version record, unless it starts with
+// NoTransactionMarker. A file must not contain its own COMMIT, which would end that transaction early.
 func (m *Migration) RunMigrations(migrationsPath string, requiredDbVersion int) (int, error) {
 	currentVersion, err := m.getDBVersion()
 	if err != nil {
@@ -73,15 +82,8 @@ func (m *Migration) RunMigrations(migrationsPath string, requiredDbVersion int) 
 			return currentVersion, fmt.Errorf("failed to read migration file %s: %w", migrationFile, err)
 		}
 
-		_, err = m.pool.Exec(context.Background(), string(sqlBytes))
-		if err != nil {
-			return currentVersion, fmt.Errorf("failed to execute migration %d: %w", version, err)
-		}
-
-		insertQuery := `INSERT INTO ` + m.tableName + ` (id) VALUES ($1)`
-		_, err = m.pool.Exec(context.Background(), insertQuery, version)
-		if err != nil {
-			return currentVersion, fmt.Errorf("failed to update db_version to %d: %w", version, err)
+		if err := m.applyMigration(context.Background(), version, string(sqlBytes)); err != nil {
+			return currentVersion, err
 		}
 
 		log.Printf("Successfully applied migration %d", version)
@@ -93,4 +95,35 @@ func (m *Migration) RunMigrations(migrationsPath string, requiredDbVersion int) 
 	}
 	log.Printf("Database migrations completed. Now at version %d", currentVersion)
 	return currentVersion, nil
+}
+
+// applyMigration runs one migration file and records its version, both or neither.
+func (m *Migration) applyMigration(ctx context.Context, version int, sql string) error {
+	if runsOutsideTransaction(sql) {
+		return m.executeAndRecord(ctx, m.pool, version, sql)
+	}
+	return pgx.BeginFunc(ctx, m.pool, func(tx pgx.Tx) error {
+		return m.executeAndRecord(ctx, tx, version, sql)
+	})
+}
+
+func (m *Migration) executeAndRecord(ctx context.Context, db executor, version int, sql string) error {
+	if _, err := db.Exec(ctx, sql); err != nil {
+		return fmt.Errorf("failed to execute migration %d: %w", version, err)
+	}
+	insertQuery := `INSERT INTO ` + m.tableName + ` (id) VALUES ($1)`
+	if _, err := db.Exec(ctx, insertQuery, version); err != nil {
+		return fmt.Errorf("failed to update db_version to %d: %w", version, err)
+	}
+	return nil
+}
+
+func runsOutsideTransaction(sql string) bool {
+	firstLine, _, _ := strings.Cut(sql, "\n")
+	return strings.TrimSpace(firstLine) == NoTransactionMarker
+}
+
+// executor is the part of a pool or a transaction a migration runs on.
+type executor interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }
