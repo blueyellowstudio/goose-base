@@ -1245,7 +1245,11 @@ func TestMfaVerifyHandler_MapsErrors(t *testing.T) {
 		{"too many attempts", mfaVerifyWrapped(identityManager.ErrTooManyAttempts, 429), http.StatusTooManyRequests, "tooManyAttempts"},
 		{"factor not found", &identityManager.ProviderError{StatusCode: 404}, http.StatusNotFound, "factorNotFound"},
 		{"provider unavailable", &identityManager.ProviderError{StatusCode: 503}, http.StatusServiceUnavailable, "mfaUnavailable"},
-		{"challenge expired", &identityManager.ProviderError{StatusCode: 422, Message: "mfa_challenge_expired"}, http.StatusInternalServerError, "internalError"},
+		{"challenge expired", &identityManager.ProviderError{StatusCode: 422, Message: "mfa_challenge_expired"}, http.StatusBadRequest, "invalidRequest"},
+		{"provider bad request", &identityManager.ProviderError{StatusCode: 400}, http.StatusBadRequest, "invalidRequest"},
+		{"provider unauthorized", &identityManager.ProviderError{StatusCode: 401}, http.StatusUnauthorized, "unauthorized"},
+		{"provider forbidden without sentinel", &identityManager.ProviderError{StatusCode: 403}, http.StatusUnauthorized, "unauthorized"},
+		{"unknown error", errors.New("boom"), http.StatusInternalServerError, "internalError"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
