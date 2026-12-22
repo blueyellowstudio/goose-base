@@ -71,6 +71,32 @@ func (s *SupabaseIdentityManager) doAnonRequest(ctx context.Context, method, url
 	return s.do(req)
 }
 
+// doUserRequest calls GoTrue as the signed-in user: anon key plus the user's access token.
+// Any 2xx is success and is decoded into out when out is set; other answers become MFA errors.
+func (s *SupabaseIdentityManager) doUserRequest(ctx context.Context, method, path, accessToken string, body, out any) error {
+	req, err := s.newRequest(ctx, method, s.supabaseURL+path, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("apikey", s.supabaseAnonKey)
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+
+	answer, status, err := s.do(req)
+	if err != nil {
+		return err
+	}
+	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+		return parseMfaError(answer, status, "supabase "+method+" "+path)
+	}
+	if out == nil || len(answer) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(answer, out); err != nil {
+		return fmt.Errorf("failed to parse response: %w", err)
+	}
+	return nil
+}
+
 func (s *SupabaseIdentityManager) do(req *http.Request) ([]byte, int, error) {
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -111,6 +137,25 @@ func parseAnonError(body []byte, status int, context string) error {
 		}
 	}
 	return rawProviderError(body, status, context)
+}
+
+// parseMfaError turns a GoTrue MFA error answer into a *ProviderError, joined with the
+// sentinel its error_code names (DA2).
+func parseMfaError(body []byte, status int, context string) error {
+	var errResp struct {
+		ErrorCode string `json:"error_code"`
+		Msg       string `json:"msg"`
+	}
+	providerErr := rawProviderError(body, status, context)
+	if json.Unmarshal(body, &errResp) == nil && errResp.Msg != "" {
+		providerErr = &ProviderError{Operation: context, StatusCode: status, Message: errResp.Msg}
+	}
+
+	sentinel, known := mfaErrorCodes[errResp.ErrorCode]
+	if !known {
+		return providerErr
+	}
+	return fmt.Errorf("%w: %w", sentinel, providerErr)
 }
 
 // rawProviderError keeps the whole body of an answer without a known error shape.
