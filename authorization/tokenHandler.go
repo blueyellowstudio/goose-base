@@ -22,4 +22,6 @@ type ContextIdentity struct {
 	UserEmail string
 	Username  string
 	Role      string
+	// Aal is the aal claim of the token; empty for tokens without it.
+	Aal string
 }

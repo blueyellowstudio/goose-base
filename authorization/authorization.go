@@ -9,8 +9,8 @@ const (
 	CookieMaxAge = 7 * 24 * 60 * 60
 )
 
-// extractToken returns the authorization token from the request, refreshtoken
-func (a *Authorization) extractToken(r *http.Request) string {
+// TokenFromRequest returns the authorization token from the request, refreshtoken
+func (a *Authorization) TokenFromRequest(r *http.Request) string {
 	// First, try Authorization header
 	authHeader := r.Header.Get("Authorization")
 	if token := strings.TrimPrefix(authHeader, "Bearer "); token != "" && token != authHeader {

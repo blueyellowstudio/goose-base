@@ -3,6 +3,8 @@ package authentication
 import (
 	"encoding/json"
 	"net/http"
+
+	"github.com/blueyellowstudio/goose-base/authorization"
 )
 
 // SessionResponse answers "who am I, and am I still signed in" for a client that
@@ -14,6 +16,7 @@ type SessionResponse struct {
 	Email         string `json:"email,omitempty"`
 	Username      string `json:"username,omitempty"`
 	Role          string `json:"role,omitempty"`
+	Aal           string `json:"aal,omitempty"`
 }
 
 // SessionHandler reports the session carried by the request's cookie.
@@ -28,16 +31,25 @@ func (a *Authentication) SessionHandler(w http.ResponseWriter, r *http.Request) 
 
 	if a.authorizer != nil {
 		if identity, ok := a.authorizer.IdentityFromRequest(r); ok {
-			response = SessionResponse{
-				Authenticated: true,
-				UserID:        identity.UserID.String(),
-				Email:         identity.UserEmail,
-				Username:      identity.Username,
-				Role:          identity.Role,
-			}
+			response = sessionResponseOf(identity)
 		}
 	}
 
+	writeSessionResponse(w, response)
+}
+
+func sessionResponseOf(identity authorization.ContextIdentity) SessionResponse {
+	return SessionResponse{
+		Authenticated: true,
+		UserID:        identity.UserID.String(),
+		Email:         identity.UserEmail,
+		Username:      identity.Username,
+		Role:          identity.Role,
+		Aal:           identity.Aal,
+	}
+}
+
+func writeSessionResponse(w http.ResponseWriter, response SessionResponse) {
 	// no-store keeps a proxy or the bfcache from serving one user's session to another.
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
