@@ -85,11 +85,26 @@ func (a *Authorization) ContextFromRequest(r *http.Request) (context.Context, er
 		}
 	}
 
-	token := a.extractToken(r)
+	token := a.TokenFromRequest(r)
 	if token == "" {
 		return ctx, errors.New("no authorization token found")
 	}
 
+	return a.contextFromToken(ctx, token)
+}
+
+// IdentityFromToken validates the given token and returns the identity it carries.
+// It reads only that token, so the AuthorizationOverwrite debug header is ignored.
+func (a *Authorization) IdentityFromToken(ctx context.Context, token string) (ContextIdentity, error) {
+	tokenCtx, err := a.contextFromToken(ctx, token)
+	if err != nil {
+		return ContextIdentity{}, err
+	}
+
+	return a.TokenHandler.GetIdentityFromContext(tokenCtx)
+}
+
+func (a *Authorization) contextFromToken(ctx context.Context, token string) (context.Context, error) {
 	claims, err := a.validateToken(token)
 	if err != nil {
 		return ctx, fmt.Errorf("token validation failed: %w", err)
