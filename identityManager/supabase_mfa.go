@@ -31,6 +31,9 @@ func (s *SupabaseIdentityManager) EnrollTotp(ctx context.Context, token, friendl
 }
 
 func (s *SupabaseIdentityManager) Challenge(ctx context.Context, token, factorId string) (*Challenge, error) {
+	if err := checkFactorId("supabase mfa challenge", factorId); err != nil {
+		return nil, err
+	}
 	var answer challengeWire
 	err := s.doUserRequest(ctx, http.MethodPost, factorPath(factorId)+"/challenge", token, map[string]string{}, &answer)
 	if err != nil {
@@ -40,6 +43,9 @@ func (s *SupabaseIdentityManager) Challenge(ctx context.Context, token, factorId
 }
 
 func (s *SupabaseIdentityManager) Verify(ctx context.Context, token, factorId, challengeId, code string) (*AuthResponse, error) {
+	if err := checkFactorId("supabase mfa verify", factorId); err != nil {
+		return nil, err
+	}
 	body := map[string]string{"challenge_id": challengeId, "code": code}
 	var answer AuthResponse
 	err := s.doUserRequest(ctx, http.MethodPost, factorPath(factorId)+"/verify", token, body, &answer)
@@ -50,6 +56,9 @@ func (s *SupabaseIdentityManager) Verify(ctx context.Context, token, factorId, c
 }
 
 func (s *SupabaseIdentityManager) Unenroll(ctx context.Context, token, factorId string) error {
+	if err := checkFactorId("supabase mfa unenroll", factorId); err != nil {
+		return err
+	}
 	if err := s.doUserRequest(ctx, http.MethodDelete, factorPath(factorId), token, nil, nil); err != nil {
 		return fmt.Errorf("supabase mfa unenroll: %w", err)
 	}
@@ -65,6 +74,9 @@ func (s *SupabaseIdentityManager) ListUserFactors(ctx context.Context, userId uu
 }
 
 func (s *SupabaseIdentityManager) DeleteUserFactor(ctx context.Context, userId uuid.UUID, factorId string) error {
+	if err := checkFactorId("supabase mfa delete user factor", factorId); err != nil {
+		return err
+	}
 	path := adminFactorsPath(userId) + "/" + url.PathEscape(factorId)
 	if err := s.doAdminMfaRequest(ctx, http.MethodDelete, path, nil); err != nil {
 		return fmt.Errorf("supabase mfa delete user factor: %w", err)
@@ -87,6 +99,14 @@ func (s *SupabaseIdentityManager) doAdminMfaRequest(ctx context.Context, method,
 		return fmt.Errorf("failed to parse response: %w", err)
 	}
 	return nil
+}
+
+// checkFactorId refuses ids that URL path cleaning would turn into another endpoint.
+func checkFactorId(operation, factorId string) error {
+	if factorId != "" && factorId != "." && factorId != ".." {
+		return nil
+	}
+	return &ProviderError{Operation: operation, StatusCode: http.StatusNotFound, Message: "factor not found"}
 }
 
 func factorPath(factorId string) string {
