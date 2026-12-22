@@ -623,3 +623,53 @@ func mfaManagerAssertFactors(t *testing.T, got []Factor) {
 		}
 	}
 }
+
+func TestMfaManagerRefusesDotFactorIds(t *testing.T) {
+	calls := map[string]func(manager *SupabaseIdentityManager, factorId string) error{
+		"Challenge": func(manager *SupabaseIdentityManager, factorId string) error {
+			_, err := manager.Challenge(t.Context(), mfaManagerUserToken, factorId)
+			return err
+		},
+		"Verify": func(manager *SupabaseIdentityManager, factorId string) error {
+			_, err := manager.Verify(t.Context(), mfaManagerUserToken, factorId, "challenge-1", "123456")
+			return err
+		},
+		"Unenroll": func(manager *SupabaseIdentityManager, factorId string) error {
+			return manager.Unenroll(t.Context(), mfaManagerUserToken, factorId)
+		},
+		"DeleteUserFactor": func(manager *SupabaseIdentityManager, factorId string) error {
+			return manager.DeleteUserFactor(t.Context(), mfaManagerUserId, factorId)
+		},
+	}
+	sentinels := []error{ErrInsufficientAal, ErrInvalidCode, ErrFactorNameConflict, ErrTooManyAttempts}
+	for _, method := range []string{"Challenge", "Verify", "Unenroll", "DeleteUserFactor"} {
+		for _, factorId := range []string{"", ".", ".."} {
+			t.Run(method+"/"+factorId, func(t *testing.T) {
+				manager, requests := newMfaManagerServer(t, 200, `{"id":"factor-1"}`)
+
+				err := calls[method](manager, factorId)
+
+				select {
+				case request := <-requests:
+					t.Errorf("request reached the server: %s %s", request.Method, request.Path)
+				default:
+				}
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				var providerError *ProviderError
+				if !errors.As(err, &providerError) {
+					t.Fatalf("error %v is not a *ProviderError", err)
+				}
+				if providerError.StatusCode != http.StatusNotFound {
+					t.Errorf("StatusCode = %d, want %d", providerError.StatusCode, http.StatusNotFound)
+				}
+				for _, sentinel := range sentinels {
+					if errors.Is(err, sentinel) {
+						t.Errorf("errors.Is(err, %v) = true, want false", sentinel)
+					}
+				}
+			})
+		}
+	}
+}
