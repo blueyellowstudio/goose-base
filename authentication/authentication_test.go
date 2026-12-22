@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -908,5 +910,461 @@ func TestRegisterHandler_NoHookLeavesBehaviourUnchanged(t *testing.T) {
 	}
 	if lookups != 0 {
 		t.Fatalf("expected no lookup without a hook, got %d", lookups)
+	}
+}
+
+var mfaVerifyUserID = uuid.MustParse("6a3e1c52-0000-4000-8000-000000000001")
+
+type mfaVerifyChallengeCall struct {
+	token    string
+	factorId string
+}
+
+type mfaVerifyCall struct {
+	token       string
+	factorId    string
+	challengeId string
+	code        string
+}
+
+type mfaVerifyFakeManager struct {
+	challenge      func(ctx context.Context, token, factorId string) (*identityManager.Challenge, error)
+	verify         func(ctx context.Context, token, factorId, challengeId, code string) (*identityManager.AuthResponse, error)
+	challengeCalls []mfaVerifyChallengeCall
+	verifyCalls    []mfaVerifyCall
+}
+
+func (m *mfaVerifyFakeManager) Challenge(ctx context.Context, token, factorId string) (*identityManager.Challenge, error) {
+	m.challengeCalls = append(m.challengeCalls, mfaVerifyChallengeCall{token: token, factorId: factorId})
+	if m.challenge == nil {
+		return nil, errors.New("unexpected call")
+	}
+	return m.challenge(ctx, token, factorId)
+}
+
+func (m *mfaVerifyFakeManager) Verify(ctx context.Context, token, factorId, challengeId, code string) (*identityManager.AuthResponse, error) {
+	m.verifyCalls = append(m.verifyCalls, mfaVerifyCall{token: token, factorId: factorId, challengeId: challengeId, code: code})
+	if m.verify == nil {
+		return nil, errors.New("unexpected call")
+	}
+	return m.verify(ctx, token, factorId, challengeId, code)
+}
+
+func (m *mfaVerifyFakeManager) ListFactors(context.Context, string) ([]identityManager.Factor, error) {
+	return nil, errors.New("unexpected call")
+}
+
+func (m *mfaVerifyFakeManager) EnrollTotp(context.Context, string, string) (*identityManager.TotpEnrollment, error) {
+	return nil, errors.New("unexpected call")
+}
+
+func (m *mfaVerifyFakeManager) Unenroll(context.Context, string, string) error {
+	return errors.New("unexpected call")
+}
+
+func (m *mfaVerifyFakeManager) ListUserFactors(context.Context, uuid.UUID) ([]identityManager.Factor, error) {
+	return nil, errors.New("unexpected call")
+}
+
+func (m *mfaVerifyFakeManager) DeleteUserFactor(context.Context, uuid.UUID, string) error {
+	return errors.New("unexpected call")
+}
+
+func mfaVerifyTokenHandler() *mockAuthTokenHandler {
+	return &mockAuthTokenHandler{
+		createContext: func(ctx context.Context, claims jwt.MapClaims) (context.Context, error) {
+			sub, _ := claims["sub"].(string)
+			email, _ := claims["email"].(string)
+			aal, _ := claims["aal"].(string)
+			identity := authorization.ContextIdentity{UserID: uuid.MustParse(sub), UserEmail: email, Aal: aal}
+			return context.WithValue(ctx, sessionIdentityKey{}, identity), nil
+		},
+		getIdentityFromContext: func(ctx context.Context) (authorization.ContextIdentity, error) {
+			stored, ok := ctx.Value(sessionIdentityKey{}).(authorization.ContextIdentity)
+			if !ok {
+				return authorization.ContextIdentity{}, errors.New("no identity")
+			}
+			return stored, nil
+		},
+	}
+}
+
+func mfaVerifyToken(t *testing.T, userID uuid.UUID, email, aal string) string {
+	t.Helper()
+	return signedTestToken(t, jwt.MapClaims{
+		"sub":   userID.String(),
+		"email": email,
+		"aal":   aal,
+		"exp":   time.Now().Add(time.Hour).Unix(),
+	})
+}
+
+func mfaVerifyNewSession(t *testing.T) *identityManager.AuthResponse {
+	t.Helper()
+	return &identityManager.AuthResponse{
+		AccessToken:  mfaVerifyToken(t, mfaVerifyUserID, "new@example.com", "aal2"),
+		RefreshToken: "new-refresh",
+		ExpiresIn:    3600,
+	}
+}
+
+func mfaVerifyWrapped(sentinel error, status int) error {
+	providerErr := &identityManager.ProviderError{Operation: "op", StatusCode: status, Message: "m"}
+	return fmt.Errorf("supabase mfa verify: %w", fmt.Errorf("%w: %w", sentinel, providerErr))
+}
+
+type mfaVerifyKind struct {
+	name    string
+	handler func(a *Authentication, mfa identityManager.MfaManager) http.HandlerFunc
+	body    string
+	prepare func(req *http.Request)
+}
+
+func mfaVerifyKinds() []mfaVerifyKind {
+	return []mfaVerifyKind{
+		{
+			name: "verify",
+			handler: func(a *Authentication, mfa identityManager.MfaManager) http.HandlerFunc {
+				return a.MfaVerifyHandler(mfa)
+			},
+			body:    `{"factorId":"factor-1","challengeId":"challenge-1","code":"123456"}`,
+			prepare: func(*http.Request) {},
+		},
+		{
+			name: "enroll",
+			handler: func(a *Authentication, mfa identityManager.MfaManager) http.HandlerFunc {
+				return a.MfaEnrollVerifyHandler(mfa, func(r *http.Request) string { return r.PathValue("factorId") })
+			},
+			body:    `{"code":"654321"}`,
+			prepare: func(req *http.Request) { req.SetPathValue("factorId", "factor-route") },
+		},
+	}
+}
+
+func mfaVerifyFakeAnswering(session *identityManager.AuthResponse) *mfaVerifyFakeManager {
+	return &mfaVerifyFakeManager{
+		challenge: func(context.Context, string, string) (*identityManager.Challenge, error) {
+			return &identityManager.Challenge{Id: "challenge-enroll"}, nil
+		},
+		verify: func(context.Context, string, string, string, string) (*identityManager.AuthResponse, error) {
+			return session, nil
+		},
+	}
+}
+
+func mfaVerifyFakeFailingVerify(err error) *mfaVerifyFakeManager {
+	fake := mfaVerifyFakeAnswering(nil)
+	fake.verify = func(context.Context, string, string, string, string) (*identityManager.AuthResponse, error) {
+		return nil, err
+	}
+	return fake
+}
+
+func mfaVerifyRequest(t *testing.T, kind mfaVerifyKind, token, body string) *http.Request {
+	t.Helper()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/mfa/verify", strings.NewReader(body))
+	if token != "" {
+		req.AddCookie(&http.Cookie{Name: "token", Value: token})
+	}
+	kind.prepare(req)
+	return req
+}
+
+func mfaVerifyServe(t *testing.T, a *Authentication, kind mfaVerifyKind, fake *mfaVerifyFakeManager, req *http.Request) *httptest.ResponseRecorder {
+	t.Helper()
+	rr := httptest.NewRecorder()
+	kind.handler(a, fake).ServeHTTP(rr, req)
+	return rr
+}
+
+func mfaVerifyRequestToken(t *testing.T) string {
+	t.Helper()
+	return mfaVerifyToken(t, mfaVerifyUserID, "old@example.com", "aal1")
+}
+
+func mfaVerifyNewAuthentication(isProduction bool) *Authentication {
+	return newTestAuthentication(&mockIdentityManager{}, mfaVerifyTokenHandler(), isProduction)
+}
+
+func mfaVerifyErrorCode(t *testing.T, rr *httptest.ResponseRecorder) string {
+	t.Helper()
+	var body map[string]string
+	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+		t.Fatalf("failed to decode error body %q: %v", rr.Body.String(), err)
+	}
+	return body["error"]
+}
+
+func mfaVerifyAssertRefusal(t *testing.T, rr *httptest.ResponseRecorder, logs *recordingLogHandler, status int, code string) {
+	t.Helper()
+	if rr.Code != status {
+		t.Fatalf("status = %d, want %d (body %s)", rr.Code, status, rr.Body.String())
+	}
+	if got := mfaVerifyErrorCode(t, rr); got != code {
+		t.Fatalf("error = %q, want %q", got, code)
+	}
+	if contentType := rr.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", contentType)
+	}
+	if cookies := rr.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("expected no cookie, got %+v", cookies)
+	}
+	if len(logs.errorRecords()) < 1 {
+		t.Fatal("expected the error status to be logged")
+	}
+}
+
+func mfaVerifyLoginCookies(t *testing.T, isProduction bool, session *identityManager.AuthResponse) []*http.Cookie {
+	t.Helper()
+	idm := &mockIdentityManager{
+		authenticate: func(context.Context, string, string) (*identityManager.AuthResponse, error) {
+			return session, nil
+		},
+	}
+	a := newTestAuthentication(idm, mfaVerifyTokenHandler(), isProduction)
+	body := strings.NewReader(`{"email":"a@b.c","password":"x"}`)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/login", body)
+	rr := httptest.NewRecorder()
+
+	a.LoginHandler(rr, req)
+
+	return rr.Result().Cookies()
+}
+
+func TestMfaVerifyHandlers_SetBothCookiesLikeLogin(t *testing.T) {
+	for _, kind := range mfaVerifyKinds() {
+		for _, isProduction := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/production=%t", kind.name, isProduction), func(t *testing.T) {
+				session := mfaVerifyNewSession(t)
+				loginCookies := mfaVerifyLoginCookies(t, isProduction, session)
+				a := mfaVerifyNewAuthentication(isProduction)
+				req := mfaVerifyRequest(t, kind, mfaVerifyRequestToken(t), kind.body)
+
+				rr := mfaVerifyServe(t, a, kind, mfaVerifyFakeAnswering(session), req)
+
+				if rr.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200 (body %s)", rr.Code, rr.Body.String())
+				}
+				cookies := rr.Result().Cookies()
+				if len(cookies) != 2 {
+					t.Fatalf("expected 2 cookies, got %+v", cookies)
+				}
+				token := cookieByName(cookies, "token")
+				refresh := cookieByName(cookies, "refresh")
+				if token == nil || refresh == nil {
+					t.Fatalf("expected cookies token and refresh, got %+v", cookies)
+				}
+				if token.Value != session.AccessToken {
+					t.Fatalf("token cookie = %q, want the new access token", token.Value)
+				}
+				if refresh.Value != "new-refresh" {
+					t.Fatalf("refresh cookie = %q, want new-refresh", refresh.Value)
+				}
+				for _, got := range []*http.Cookie{token, refresh} {
+					want := cookieByName(loginCookies, got.Name)
+					if want == nil {
+						t.Fatalf("login set no %s cookie", got.Name)
+					}
+					if got.Path != want.Path || got.MaxAge != want.MaxAge || got.HttpOnly != want.HttpOnly ||
+						got.Secure != want.Secure || got.SameSite != want.SameSite {
+						t.Fatalf("%s cookie attributes = %+v, want those of login %+v", got.Name, got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMfaVerifyHandlers_AnswerSessionOfNewToken(t *testing.T) {
+	requestToken := mfaVerifyRequestToken(t)
+	for _, kind := range mfaVerifyKinds() {
+		for _, isProduction := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/production=%t", kind.name, isProduction), func(t *testing.T) {
+				a := mfaVerifyNewAuthentication(isProduction)
+				fake := mfaVerifyFakeAnswering(mfaVerifyNewSession(t))
+				req := mfaVerifyRequest(t, kind, requestToken, kind.body)
+
+				rr := mfaVerifyServe(t, a, kind, fake, req)
+
+				want := SessionResponse{Authenticated: true, UserID: mfaVerifyUserID.String(), Email: "new@example.com", Aal: "aal2"}
+				if got := decodeSessionResponse(t, rr); got != want {
+					t.Fatalf("response = %+v, want %+v", got, want)
+				}
+				if !strings.Contains(rr.Body.String(), `"aal":"aal2"`) {
+					t.Fatalf("raw body %s lacks aal", rr.Body.String())
+				}
+				mfaVerifyAssertCalls(t, kind, fake, requestToken)
+			})
+		}
+	}
+}
+
+func mfaVerifyAssertCalls(t *testing.T, kind mfaVerifyKind, fake *mfaVerifyFakeManager, requestToken string) {
+	t.Helper()
+	var wantChallenges []mfaVerifyChallengeCall
+	wantVerify := mfaVerifyCall{token: requestToken, factorId: "factor-1", challengeId: "challenge-1", code: "123456"}
+	if kind.name == "enroll" {
+		wantChallenges = []mfaVerifyChallengeCall{{token: requestToken, factorId: "factor-route"}}
+		wantVerify = mfaVerifyCall{token: requestToken, factorId: "factor-route", challengeId: "challenge-enroll", code: "654321"}
+	}
+	if !reflect.DeepEqual(fake.challengeCalls, wantChallenges) {
+		t.Fatalf("challenge calls = %+v, want %+v", fake.challengeCalls, wantChallenges)
+	}
+	if !reflect.DeepEqual(fake.verifyCalls, []mfaVerifyCall{wantVerify}) {
+		t.Fatalf("verify calls = %+v, want %+v", fake.verifyCalls, []mfaVerifyCall{wantVerify})
+	}
+}
+
+func TestMfaVerifyHandlers_DoNotRunLoginHook(t *testing.T) {
+	for _, kind := range mfaVerifyKinds() {
+		t.Run(kind.name, func(t *testing.T) {
+			a := mfaVerifyNewAuthentication(true)
+			recorder := recordLoginHook(a)
+			req := mfaVerifyRequest(t, kind, mfaVerifyRequestToken(t), kind.body)
+
+			rr := mfaVerifyServe(t, a, kind, mfaVerifyFakeAnswering(mfaVerifyNewSession(t)), req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200 (body %s)", rr.Code, rr.Body.String())
+			}
+			assertHookDidNotRun(t, recorder)
+		})
+	}
+}
+
+func TestMfaVerifyHandler_MapsErrors(t *testing.T) {
+	kind := mfaVerifyKinds()[0]
+	tests := []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{"invalid code", mfaVerifyWrapped(identityManager.ErrInvalidCode, 422), http.StatusBadRequest, "invalidCode"},
+		{"insufficient aal", mfaVerifyWrapped(identityManager.ErrInsufficientAal, 403), http.StatusForbidden, "mfaRequired"},
+		{"too many attempts", mfaVerifyWrapped(identityManager.ErrTooManyAttempts, 429), http.StatusTooManyRequests, "tooManyAttempts"},
+		{"factor not found", &identityManager.ProviderError{StatusCode: 404}, http.StatusNotFound, "factorNotFound"},
+		{"provider unavailable", &identityManager.ProviderError{StatusCode: 503}, http.StatusServiceUnavailable, "mfaUnavailable"},
+		{"challenge expired", &identityManager.ProviderError{StatusCode: 422, Message: "mfa_challenge_expired"}, http.StatusInternalServerError, "internalError"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			a := mfaVerifyNewAuthentication(true)
+			req := mfaVerifyRequest(t, kind, mfaVerifyRequestToken(t), kind.body)
+
+			rr := mfaVerifyServe(t, a, kind, mfaVerifyFakeFailingVerify(tt.err), req)
+
+			mfaVerifyAssertRefusal(t, rr, logs, tt.status, tt.code)
+		})
+	}
+}
+
+func TestMfaEnrollVerifyHandler_ChallengeErrorStopsBeforeVerify(t *testing.T) {
+	kind := mfaVerifyKinds()[1]
+	logs := captureLogs(t)
+	a := mfaVerifyNewAuthentication(true)
+	fake := mfaVerifyFakeAnswering(mfaVerifyNewSession(t))
+	fake.challenge = func(context.Context, string, string) (*identityManager.Challenge, error) {
+		return nil, &identityManager.ProviderError{StatusCode: 404}
+	}
+	req := mfaVerifyRequest(t, kind, mfaVerifyRequestToken(t), kind.body)
+
+	rr := mfaVerifyServe(t, a, kind, fake, req)
+
+	mfaVerifyAssertRefusal(t, rr, logs, http.StatusNotFound, "factorNotFound")
+	if len(fake.verifyCalls) != 0 {
+		t.Fatalf("verify calls = %+v, want none", fake.verifyCalls)
+	}
+}
+
+func TestMfaEnrollVerifyHandler_WrongCode(t *testing.T) {
+	kind := mfaVerifyKinds()[1]
+	logs := captureLogs(t)
+	a := mfaVerifyNewAuthentication(true)
+	fake := mfaVerifyFakeFailingVerify(mfaVerifyWrapped(identityManager.ErrInvalidCode, 422))
+	req := mfaVerifyRequest(t, kind, mfaVerifyRequestToken(t), kind.body)
+
+	rr := mfaVerifyServe(t, a, kind, fake, req)
+
+	mfaVerifyAssertRefusal(t, rr, logs, http.StatusBadRequest, "invalidCode")
+}
+
+func TestMfaVerifyHandlers_RefuseRequestWithoutToken(t *testing.T) {
+	for _, kind := range mfaVerifyKinds() {
+		t.Run(kind.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			a := mfaVerifyNewAuthentication(true)
+			fake := mfaVerifyFakeAnswering(mfaVerifyNewSession(t))
+			req := mfaVerifyRequest(t, kind, "", kind.body)
+
+			rr := mfaVerifyServe(t, a, kind, fake, req)
+
+			mfaVerifyAssertRefusal(t, rr, logs, http.StatusUnauthorized, "unauthorized")
+			if len(fake.challengeCalls) != 0 || len(fake.verifyCalls) != 0 {
+				t.Fatalf("provider called: challenge %+v, verify %+v", fake.challengeCalls, fake.verifyCalls)
+			}
+		})
+	}
+}
+
+func TestMfaVerifyHandlers_RefuseMalformedBody(t *testing.T) {
+	for _, kind := range mfaVerifyKinds() {
+		t.Run(kind.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			a := mfaVerifyNewAuthentication(true)
+			fake := mfaVerifyFakeAnswering(mfaVerifyNewSession(t))
+			req := mfaVerifyRequest(t, kind, mfaVerifyRequestToken(t), `{"code":`)
+
+			rr := mfaVerifyServe(t, a, kind, fake, req)
+
+			mfaVerifyAssertRefusal(t, rr, logs, http.StatusBadRequest, "invalidRequest")
+			if len(fake.challengeCalls) != 0 || len(fake.verifyCalls) != 0 {
+				t.Fatalf("provider called: challenge %+v, verify %+v", fake.challengeCalls, fake.verifyCalls)
+			}
+		})
+	}
+}
+
+func TestMfaVerifyHandler_KeepsCookiesWhenNewTokenUnreadable(t *testing.T) {
+	kind := mfaVerifyKinds()[0]
+	logs := captureLogs(t)
+	a := mfaVerifyNewAuthentication(true)
+	session := &identityManager.AuthResponse{AccessToken: "not-a-jwt", RefreshToken: "new-refresh"}
+	req := mfaVerifyRequest(t, kind, mfaVerifyRequestToken(t), kind.body)
+
+	rr := mfaVerifyServe(t, a, kind, mfaVerifyFakeAnswering(session), req)
+
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rr.Code)
+	}
+	if got := mfaVerifyErrorCode(t, rr); got != "internalError" {
+		t.Fatalf("error = %q, want internalError", got)
+	}
+	cookies := rr.Result().Cookies()
+	token := cookieByName(cookies, "token")
+	refresh := cookieByName(cookies, "refresh")
+	if token == nil || token.Value != "not-a-jwt" || refresh == nil || refresh.Value != "new-refresh" {
+		t.Fatalf("cookies = %+v, want token=not-a-jwt and refresh=new-refresh", cookies)
+	}
+	if len(logs.errorRecords()) < 1 {
+		t.Fatal("expected the error status to be logged")
+	}
+}
+
+func TestSessionHandler_ReportsAalOfIdentity(t *testing.T) {
+	identity := authorization.ContextIdentity{UserID: mfaVerifyUserID, UserEmail: "user@example.com", Aal: "aal1"}
+	a := newTestAuthentication(&mockIdentityManager{}, newSessionTokenHandler(identity), true)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/session", nil)
+	req.AddCookie(&http.Cookie{Name: "token", Value: mfaVerifyRequestToken(t)})
+	rr := httptest.NewRecorder()
+
+	a.SessionHandler(rr, req)
+
+	if got := decodeSessionResponse(t, rr).Aal; got != "aal1" {
+		t.Fatalf("Aal = %q, want aal1", got)
+	}
+	if !strings.Contains(rr.Body.String(), `"aal":"aal1"`) {
+		t.Fatalf("raw body %s lacks aal", rr.Body.String())
 	}
 }

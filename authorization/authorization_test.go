@@ -62,7 +62,7 @@ func TestExtractToken_HeaderTakesPrecedenceOverCookie(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer header-token")
 	req.AddCookie(&http.Cookie{Name: "token", Value: "cookie-token"})
 
-	got := a.extractToken(req)
+	got := a.TokenFromRequest(req)
 	if got != "header-token" {
 		t.Fatalf("expected header token, got %q", got)
 	}
@@ -73,7 +73,7 @@ func TestExtractToken_UsesCookieFallback(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.AddCookie(&http.Cookie{Name: "token", Value: "cookie-token"})
 
-	got := a.extractToken(req)
+	got := a.TokenFromRequest(req)
 	if got != "cookie-token" {
 		t.Fatalf("expected cookie token, got %q", got)
 	}
