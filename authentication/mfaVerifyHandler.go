@@ -119,9 +119,21 @@ func mfaErrorStatus(err error) (int, string) {
 		return http.StatusNotFound, "factorNotFound"
 	case identityManager.IsUnavailable(err):
 		return http.StatusServiceUnavailable, "mfaUnavailable"
+	case errors.As(err, &providerErr) && isAuthRejection(providerErr.StatusCode):
+		return http.StatusUnauthorized, "unauthorized"
+	case errors.As(err, &providerErr) && isClientError(providerErr.StatusCode):
+		return http.StatusBadRequest, "invalidRequest"
 	default:
 		return http.StatusInternalServerError, "internalError"
 	}
+}
+
+func isAuthRejection(statusCode int) bool {
+	return statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden
+}
+
+func isClientError(statusCode int) bool {
+	return statusCode >= http.StatusBadRequest && statusCode < http.StatusInternalServerError
 }
 
 func writeMfaError(w http.ResponseWriter, r *http.Request, status int, code string, err error) {
